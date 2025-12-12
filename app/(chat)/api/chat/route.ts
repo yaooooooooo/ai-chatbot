@@ -137,6 +137,7 @@ export async function POST(request: Request) {
     } else {
       const title = await generateTitleFromUserMessage({
         message,
+        model: selectedChatModel,
       });
 
       await saveChat({
@@ -179,10 +180,27 @@ export async function POST(request: Request) {
 
     const stream = createUIMessageStream({
       execute: ({ writer: dataStream }) => {
+        // 对于 Qwen 模型，需要将 system prompt 转换为第一条消息
+        // 因为阿里云千问不支持 system 角色
+        const isQwenModel = selectedChatModel.startsWith("qwen") || selectedChatModel === "chat-model" || selectedChatModel === "chat-model-reasoning";
+        const sysPrompt = systemPrompt({ selectedChatModel, requestHints });
+        const modelMessages = convertToModelMessages(uiMessages);
+
         const result = streamText({
           model: myProvider.languageModel(selectedChatModel),
-          system: systemPrompt({ selectedChatModel, requestHints }),
-          messages: convertToModelMessages(uiMessages),
+          ...(isQwenModel
+            ? {
+                messages: [
+                  { role: "user", content: sysPrompt },
+                  { role: "assistant", content: "Understood. I'll follow these instructions." },
+                  ...modelMessages,
+                ],
+              }
+            : {
+                system: sysPrompt,
+                messages: modelMessages,
+              }
+          ),
           stopWhen: stepCountIs(5),
           experimental_activeTools:
             selectedChatModel === "chat-model-reasoning"
@@ -294,6 +312,15 @@ export async function POST(request: Request) {
 
     if (error instanceof ChatSDKError) {
       return error.toResponse();
+    }
+
+    // Check for Gemini API rate limit (429 error)
+    if (
+      error instanceof Error &&
+      (error as any).statusCode === 429
+    ) {
+      console.error("API rate limit exceeded:", error.message, { vercelId });
+      return new ChatSDKError("rate_limit:chat").toResponse();
     }
 
     // Check for Vercel AI Gateway credit card error
